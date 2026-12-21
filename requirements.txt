@@ -4,3 +4,4 @@ pyTelegramBotAPI
 gunicorn
 telethon
 beautifulsoup4
+tzdata
