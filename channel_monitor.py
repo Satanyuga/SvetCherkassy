@@ -53,7 +53,7 @@ def save_json(filename, data):
         return False
 
 def parse_date_from_message(text):
-    current_year = datetime.now().year
+    current_year = kyiv_now().year
     pattern = r'(\d{1,2})\s+(' + '|'.join(UA_MONTHS.keys()) + r')'
     match = re.search(pattern, text.lower())
     
@@ -94,7 +94,8 @@ import threading
 # ============================================================
 import hashlib
 import base64
-from datetime import timedelta
+import email.utils
+from datetime import timedelta, timezone
 
 GH_BRANCH = os.environ.get("GH_STORAGE_BRANCH", "storage")
 GH_BASE = os.environ.get("GH_BASE_BRANCH", "main")
@@ -107,21 +108,75 @@ _gh_hash = {}
 _gh_last_alert = 0
 
 
+# ============================================================
+# ТОЧНОЕ ВРЕМЯ ИЗ ИНТЕРНЕТА
+# Часы сервера могут врать. Берём время по заголовку Date
+# (Google → Cloudflare → Telegram), поправка обновляется раз в час.
+# ============================================================
+NET_OFFSET = 0.0
+NET_SYNCED_AT = 0.0
+NET_SOURCE = None
+NET_URLS = [
+    'https://www.google.com/generate_204',
+    'https://www.cloudflare.com/cdn-cgi/trace',
+    'https://api.telegram.org',
+]
+
+
+def net_sync_time(force=False):
+    """Считает поправку к локальным часам по времени из интернета."""
+    global NET_OFFSET, NET_SYNCED_AT, NET_SOURCE
+    now = time.time()
+    if not force and NET_SYNCED_AT and now - NET_SYNCED_AT < 3600:
+        return True
+    for url in NET_URLS:
+        try:
+            t0 = time.time()
+            r = requests.head(url, timeout=6, allow_redirects=False)
+            t1 = time.time()
+            d = r.headers.get('Date')
+            if not d:
+                continue
+            srv = email.utils.parsedate_to_datetime(d)
+            if srv is None:
+                continue
+            if srv.tzinfo is None:
+                srv = srv.replace(tzinfo=timezone.utc)
+            offset = srv.timestamp() - (t0 + t1) / 2
+            if abs(offset) > 86400:
+                continue
+            NET_OFFSET = offset
+            NET_SYNCED_AT = now
+            NET_SOURCE = url
+            logger.info(f"🕐 Время синхронизировано с интернетом ({url}), поправка {offset:+.1f} c")
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def net_utcnow():
+    """UTC по интернет-времени (с поправкой к локальным часам)."""
+    net_sync_time()
+    return datetime.now(timezone.utc) + timedelta(seconds=NET_OFFSET)
+
+
 def kyiv_now():
-    """Текущее время Киева (без часового пояса)."""
+    """Текущее время Киева (без часового пояса), с точностью из интернета."""
+    u = net_utcnow()
     try:
         from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("Europe/Kiev")).replace(tzinfo=None)
+        return u.astimezone(ZoneInfo("Europe/Kiev")).replace(tzinfo=None)
     except Exception:
-        u = datetime.utcnow()
+        un = u.replace(tzinfo=None)
 
         def last_sunday(month):
-            d = datetime(u.year, month, 31, 1)
+            d = datetime(un.year, month, 31, 1)
             while d.weekday() != 6:
                 d -= timedelta(days=1)
             return d
 
-        return u + timedelta(hours=3 if last_sunday(3) <= u < last_sunday(10) else 2)
+        return un + timedelta(hours=3 if last_sunday(3) <= un < last_sunday(10) else 2)
 
 
 def fmt_date(dt):
