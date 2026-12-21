@@ -118,6 +118,78 @@
         let GROUP = localStorage.getItem('userGroup') || "4.1";
         let CURRENT_TAB = 'today';
 
+        // ===== ТОЧНОЕ ВРЕМЯ КИЕВА ИЗ ИНТЕРНЕТА =====
+        // Часы телефона/компьютера могут врать. Берём точное время из интернета
+        // (сначала прямой запрос к сервису времени, затем свой сервер /time),
+        // и храним поправку к часам устройства.
+        let TIME_OFFSET = 0;      // мс: точное время минус часы устройства
+        let TIME_OK = false;
+        let TIME_SRC = '';
+
+        async function syncTime() {
+            // 1) прямой запрос точного времени (UTC по заголовку Date сервиса времени)
+            const t0 = Date.now();
+            try {
+                let r = await fetch('https://timeapi.io/api/Time/current/zone?timeZone=Europe/Kiev&t=' + t0, {cache: 'no-store'});
+                const t1 = Date.now();
+                let d = r.headers.get('date');
+                if (r.ok && d) {
+                    TIME_OFFSET = Date.parse(d) - Math.round((t0 + t1) / 2);
+                    TIME_OK = true;
+                    TIME_SRC = 'timeapi.io';
+                    return;
+                }
+            } catch (e) {}
+
+            // 2) точное время своего сервера (он синхронизирован из интернета)
+            try {
+                let r = await fetch('/time?t=' + t0, {cache: 'no-store'});
+                if (r.ok) {
+                    let j = await r.json();
+                    const t1 = Date.now();
+                    if (j && j.ts) {
+                        TIME_OFFSET = j.ts * 1000 - Math.round((t0 + t1) / 2);
+                        TIME_OK = true;
+                        TIME_SRC = 'server';
+                        return;
+                    }
+                }
+            } catch (e) {}
+
+            // 3) запасной вариант: заголовок Date своего же сервера
+            try {
+                let r = await fetch('/ping?t=' + Date.now(), {cache: 'no-store'});
+                const t1 = Date.now();
+                let d = r.headers.get('date');
+                if (d) {
+                    TIME_OFFSET = Date.parse(d) - Math.round((t0 + t1) / 2);
+                    TIME_OK = true;
+                    TIME_SRC = 'server';
+                }
+            } catch (e) {}
+        }
+
+        // «Настоящий» момент времени с учётом интернет-поправки
+        function realNow() {
+            return new Date(Date.now() + TIME_OFFSET);
+        }
+
+        // Объект с полями Киева (привычные getHours/getDate).
+        // Считаем части времени через Intl — не зависит от часового пояса устройства.
+        const KYIV_FMT = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Europe/Kiev', year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+        });
+
+        function kyivDate() {
+            let p = {};
+            KYIV_FMT.formatToParts(new Date(realNow().getTime())).forEach(x => { p[x.type] = x.value; });
+            return new Date(
+                parseInt(p.year), parseInt(p.month) - 1, parseInt(p.day),
+                parseInt(p.hour) % 24, parseInt(p.minute), parseInt(p.second)
+            );
+        }
+
         function parseTime(t) {
             t = t.trim().replace(/[^\d:]/g, '');
             let p = t.split(':');
@@ -126,30 +198,27 @@
             return h * 60 + m;
         }
 
-        function getToday() {
-            let now = new Date(new Date().toLocaleString("en-US", {timeZone: "Europe/Kiev"}));
+        function fmtDate(now) {
             let day = now.getDate().toString().padStart(2, '0');
             let month = (now.getMonth() + 1).toString().padStart(2, '0');
             let year = now.getFullYear();
             return `${day}.${month}.${year}`;
+        }
+
+        function getToday() {
+            return fmtDate(kyivDate());
         }
 
         function getTomorrow() {
-            let now = new Date(new Date().toLocaleString("en-US", {timeZone: "Europe/Kiev"}));
+            let now = kyivDate();
             now.setDate(now.getDate() + 1);
-            let day = now.getDate().toString().padStart(2, '0');
-            let month = (now.getMonth() + 1).toString().padStart(2, '0');
-            let year = now.getFullYear();
-            return `${day}.${month}.${year}`;
+            return fmtDate(now);
         }
 
         function getYesterday() {
-            let now = new Date(new Date().toLocaleString("en-US", {timeZone: "Europe/Kiev"}));
+            let now = kyivDate();
             now.setDate(now.getDate() - 1);
-            let day = now.getDate().toString().padStart(2, '0');
-            let month = (now.getMonth() + 1).toString().padStart(2, '0');
-            let year = now.getFullYear();
-            return `${day}.${month}.${year}`;
+            return fmtDate(now);
         }
 
         function switchTab(tab) {
@@ -276,7 +345,7 @@
             
             if (sched) {
                 // Парсим интервалы для подсветки текущего
-                let kiev = new Date(new Date().toLocaleString("en-US", {timeZone: "Europe/Kiev"}));
+                let kiev = kyivDate();
                 let cur = kiev.getHours() * 60 + kiev.getMinutes();
                 let ranges = sched.match(/\d{1,2}:\d{2}\s*[–\-—]\s*\d{1,2}:\d{2}/g) || [];
                 
@@ -364,7 +433,7 @@
         }
 
         function kyivSeconds() {
-            let k = new Date(new Date().toLocaleString("en-US", {timeZone: "Europe/Kiev"}));
+            let k = kyivDate();
             return (k.getHours() * 60 + k.getMinutes()) * 60 + k.getSeconds();
         }
 
@@ -420,8 +489,15 @@
         }
 
         setInterval(() => {
-            document.getElementById('clock').innerText = new Date().toLocaleString("en-GB", {timeZone:"Europe/Kiev", hour:'2-digit', minute:'2-digit', second:'2-digit'});
-            
+            let k = kyivDate();
+            let hh = String(k.getHours()).padStart(2, '0');
+            let mm = String(k.getMinutes()).padStart(2, '0');
+            let ss = String(k.getSeconds()).padStart(2, '0');
+            let clockEl = document.getElementById('clock');
+            clockEl.innerText = `${hh}:${mm}:${ss}`;
+            clockEl.title = TIME_OK ? 'Точное время Киева (из интернета)' : 'Часы устройства';
+            clockEl.style.opacity = TIME_OK ? '1' : '0.5';
+
             // ТАЙМЕР РАБОТАЕТ ВСЕГДА, НЕ ЗАВИСИТ ОТ ВКЛАДКИ!
             calculate();
         }, 1000);
@@ -454,8 +530,24 @@
             }
         }
         
-        updateData();
+        // Передаём поправку времени в service worker (чтобы уведомления не зависели от часов телефона)
+        function pushOffsetToSW() {
+            if (!('serviceWorker' in navigator)) return;
+            navigator.serviceWorker.getRegistration().then(reg => {
+                if (reg && reg.active) reg.active.postMessage({timeOffset: TIME_OFFSET});
+            }).catch(() => {});
+        }
+
+        syncTime().then(() => { pushOffsetToSW(); updateData(); });
         setInterval(updateData, 10000);
+        setInterval(syncTime, 15 * 60 * 1000);   // поправка времени каждые 15 минут
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) { syncTime().then(pushOffsetToSW); updateData(); }
+        });
+
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js').catch(() => {});
+        }
     </script>
 </body>
 </html>
